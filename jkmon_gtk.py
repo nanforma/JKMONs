@@ -58,7 +58,7 @@ import i18n  # noqa: E402
 import jkcore  # noqa: E402
 from i18n import tr  # noqa: E402
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 WEBSITE = "https://github.com/nanforma/JKMONs"
 CONFIG = Path.home() / ".config" / "jkmon" / "config.json"
 log = logging.getLogger("jkmon.gui")
@@ -313,7 +313,8 @@ class App(Gtk.Window):
         self.scanning = False
         self.status = (None, None)  # (worker status or None, optional text override)
         self.body = None
-        self.stopping = False
+        self.closing = set()  # worker threads that are shutting down in the background
+        self.exit_workers = []
         self.auto_switched = False
 
         prov = Gtk.CssProvider()
@@ -333,7 +334,7 @@ class App(Gtk.Window):
             self.devices[saved] = {"name": self.cfg.get("name", ""), "rssi": None, "ffe0": False}
             self.render_devices(select=saved)
 
-        self.connect("delete-event", self.save_window_state)
+        self.connect("delete-event", self.on_delete)
         self.connect("destroy", self.on_destroy)
         GLib.timeout_add(500, self.tick)
         GLib.timeout_add_seconds(3, self.rotate_err)
@@ -450,17 +451,17 @@ class App(Gtk.Window):
 
     def update_toolbar(self):
         running = self.worker is not None
-        busy = self.stopping
+        # the previous session may still be closing in the background; a new one can be started meanwhile
+        closing = bool(self.closing)
         self.stop_btn.set_label(tr("Disconnect"))
-        self.stop_btn.set_sensitive(not busy)
-        if running or busy:
+        self.stop_btn.set_sensitive(running)
+        if running or closing:
             self.stop_btn.show()
         else:
             self.stop_btn.hide()
-        free = not running and not busy
-        self.connect_btn.set_sensitive(free)
-        self.demo_btn.set_sensitive(free)
-        self.scan_btn.set_sensitive(free and not self.scanning)
+        self.connect_btn.set_sensitive(not running)
+        self.demo_btn.set_sensitive(not running)
+        self.scan_btn.set_sensitive(not running and not self.scanning)
 
     def scroll_log(self, buf):
         view = getattr(self, "log_view", None)
@@ -803,39 +804,49 @@ class App(Gtk.Window):
         return False
 
     # ------------------------------------------------------------ worker control
+    # Rule: nothing on the GTK thread waits for BLE. A worker is stopped with stop_async(); its thread
+    # finishes on its own and reports back through worker_done_cb -> on_worker_done (GLib.idle_add).
+    def begin_close(self, worker):
+        self.closing.add(worker)
+        worker.stop_async()
+
+    def worker_done_cb(self, worker):
+        GLib.idle_add(self.on_worker_done, worker)  # called from the worker thread
+
+    def on_worker_done(self, worker):
+        self.closing.discard(worker)
+        if not self.closing and self.worker is None:
+            self.set_status(None)
+        self.update_toolbar()
+        return False
+
     def start_worker(self, address=None, pin=None, demo=False):
-        if self.worker:
-            self.worker.stop()
+        prev = self.worker
+        if prev is not None:
+            self.begin_close(prev)
         self.last_data = None
         self.auto_switched = False
         self.bar_scale = None
         self.bar_value = 0.0
-        self.worker = jkcore.BmsWorker(address=address, pin=pin, demo=demo)
+        self.worker = jkcore.BmsWorker(address=address, pin=pin, demo=demo, prev=prev,
+                                       on_done=self.worker_done_cb)
         self.worker.start()
         self.refresh_placeholder()
         self.update_toolbar()
 
     def stop_worker(self):
-        worker, self.worker = self.worker, None
-        self.stopping = True
-        self.update_toolbar()
-        self.set_status("starting", "Disconnecting…")
-
-        def work():
-            if worker:
-                worker.stop(timeout=2.0)
-            GLib.idle_add(self.after_stop)
-
-        threading.Thread(target=work, daemon=True).start()
-
-    def after_stop(self):
-        self.stopping = False
+        worker = self.worker
+        if worker is None:
+            return
+        log.info("[TIMING] Disconnect pressed")
+        self.worker = None
+        self.begin_close(worker)
         self.last_data = None
-        self.update_toolbar()
+        self.stack.set_visible_child_name("connect")  # the connection page shows at once
         self.refresh_placeholder()
-        self.stack.set_visible_child_name("connect")
-        self.set_status(None)
-        return False
+        self.set_status("starting", "Disconnecting…")
+        self.update_toolbar()
+        log.info("[TIMING] connection page shown")
 
     def save_window_state(self, *_):
         """Remember the window size (and maximized state) for the next start."""
@@ -849,11 +860,21 @@ class App(Gtk.Window):
             pass
         return False
 
-    def on_destroy(self, *_):
-        # Hide the window at once; the BLE session is closed with a short time limit, then the app exits.
+    def on_delete(self, *_):
+        """Window close button: hide at once, stop sessions in the background, never wait for BLE here."""
+        log.info("[TIMING] window close requested")
+        self.save_window_state()
         self.hide()
-        if self.worker:
-            self.worker.stop(timeout=1.0)
+        workers = list(self.closing) + ([self.worker] if self.worker else [])
+        self.worker = None
+        self.closing.clear()
+        for w in workers:
+            w.stop_async()
+        self.exit_workers = workers
+        log.info("[TIMING] window hidden, sessions stopping in background: %d", len(workers))
+        return False  # let GTK destroy the window and leave the main loop
+
+    def on_destroy(self, *_):
         Gtk.main_quit()
 
     # ------------------------------------------------------------ periodic update
@@ -1058,6 +1079,10 @@ def main():
         pass
     app.show_all()
     Gtk.main()
+    # The window is gone. Give the BLE threads a moment to close the link, then exit.
+    for w in app.exit_workers:
+        w.join(timeout=1.0)
+    log.info("[TIMING] application exit")
 
 
 if __name__ == "__main__":
