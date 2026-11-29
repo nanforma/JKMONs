@@ -347,6 +347,26 @@ def _pick_chars(client):
     return notify_ch, write_ch
 
 
+# Upper bound for the BLE disconnect when a session ends. A device that does not answer must not keep the
+# session (and the GUI's wait for it) alive; the link is then dropped by BlueZ.
+CLOSE_TIMEOUT = 2.0
+# How long a new session waits for the previous one to release the BMS before it connects.
+PREV_WAIT = 8.0
+
+
+async def _close_client(client):
+    """Disconnect the BLE client, bounded by CLOSE_TIMEOUT. Logs timing for diagnosis."""
+    t0 = time.monotonic()
+    log.info("[TIMING] BLE disconnect begin")
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=CLOSE_TIMEOUT)
+        log.info("[TIMING] BLE disconnect end after %.2f s", time.monotonic() - t0)
+    except asyncio.TimeoutError:
+        log.warning("[TIMING] BLE disconnect not finished after %.1f s, dropping it", CLOSE_TIMEOUT)
+    except Exception as e:  # noqa: BLE001
+        log.info("[TIMING] BLE disconnect error after %.2f s: %r", time.monotonic() - t0, e)
+
+
 async def ble_loop(mon: Monitor, args):
     from bleak import BleakClient, BleakScanner
 
@@ -386,7 +406,9 @@ async def ble_loop(mon: Monitor, args):
             gone = asyncio.Event()
             asm = FrameAssembler()
 
-            async with BleakClient(dev, disconnected_callback=lambda c: gone.set(), timeout=20) as client:
+            client = BleakClient(dev, disconnected_callback=lambda c: gone.set(), timeout=20)
+            try:
+                await client.connect()
                 notify_ch, write_ch = _pick_chars(client)
                 if notify_ch is None or write_ch is None:
                     raise RuntimeError("FFE0/FFE1 characteristics not found - not a JK BMS?")
@@ -416,6 +438,8 @@ async def ble_loop(mon: Monitor, args):
                         break
                     if idle > 5:
                         await send(CMD_CELL_INFO)  # BMS stops streaming sometimes; ask again
+            finally:
+                await _close_client(client)
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
@@ -428,40 +452,95 @@ async def ble_loop(mon: Monitor, args):
 # --------------------------------------------------------------------------
 # Worker thread + scanner used by the GUI
 # --------------------------------------------------------------------------
-class BmsWorker(threading.Thread):
-    """Runs the BLE loop (or the demo) in its own asyncio loop. Read worker.mon.snapshot()."""
+def _cancel_leftovers(loop):
+    """Cancel tasks still pending on the worker loop and let them finish briefly before the loop is closed."""
+    try:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.wait(pending, timeout=1.0))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except Exception:  # noqa: BLE001
+        log.debug("cleanup of leftover tasks failed", exc_info=True)
 
-    def __init__(self, address=None, pin=None, demo=False, name_prefix="JK"):
+
+class BmsWorker(threading.Thread):
+    """Runs the BLE loop (or the demo) in its own asyncio loop. Read worker.mon.snapshot().
+
+    Lifecycle: stop_async() never blocks. It only requests cancellation of the loop task; the thread
+    closes the BLE client (bounded by CLOSE_TIMEOUT), cleans up, calls on_done(self) and exits.
+    A worker given `prev` waits (in its own thread) until the previous session has finished before it
+    connects, so two sessions never talk to the BMS at the same time."""
+
+    def __init__(self, address=None, pin=None, demo=False, name_prefix="JK", prev=None, on_done=None):
         super().__init__(daemon=True)
         self.args = types.SimpleNamespace(address=address, pin=pin, name_prefix=name_prefix)
         self.demo = demo
         self.mon = Monitor()
         self.loop = None
         self._task = None
-        self._ready = threading.Event()
+        self._prev = prev
+        self._on_done = on_done
+        self._lock = threading.Lock()
+        self._stop_req = False
 
     def run(self):
-        self.loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self.loop)
-        coro = demo_loop(self.mon) if self.demo else ble_loop(self.mon, self.args)
-        self._task = self.loop.create_task(coro)
-        self._ready.set()
         try:
-            self.loop.run_until_complete(self._task)
-        except asyncio.CancelledError:
-            pass
-        except Exception:  # noqa: BLE001
-            log.exception("worker crashed")
+            prev, self._prev = self._prev, None  # do not keep the old worker referenced
+            if prev is not None and prev.is_alive():
+                log.info("[TIMING] new session waits for the previous one to close")
+                t0 = time.monotonic()
+                prev.join(timeout=PREV_WAIT)
+                log.info("[TIMING] previous session finished after %.2f s (still alive: %s)",
+                         time.monotonic() - t0, prev.is_alive())
+            if self._stop_req:
+                return
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            with self._lock:
+                self.loop = loop
+                coro = demo_loop(self.mon) if self.demo else ble_loop(self.mon, self.args)
+                self._task = loop.create_task(coro)
+                if self._stop_req:  # stop was requested before the task existed
+                    loop.call_soon(self._task.cancel)
+            try:
+                loop.run_until_complete(self._task)
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001
+                log.exception("worker crashed")
+            finally:
+                _cancel_leftovers(loop)
+                loop.close()
+                self.loop = None
         finally:
-            self.loop.close()
+            log.info("[TIMING] worker thread finished")
+            if self._on_done is not None:
+                try:
+                    self._on_done(self)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    def stop_async(self):
+        """Ask the session to end. Returns at once; never waits for BLE."""
+        with self._lock:
+            if self._stop_req:
+                return
+            self._stop_req = True
+            loop, task = self.loop, self._task
+        log.info("[TIMING] worker stop requested")
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:  # loop already closed: the thread is finishing anyway
+                pass
 
     def stop(self, timeout: float = 2.0):
-        """Cancel the BLE task and wait at most `timeout` seconds. A BlueZ disconnect that takes longer
-        is not waited for: the thread is a daemon and the link is dropped when the process exits."""
-        self._ready.wait(1)
-        if self.loop is not None and self._task is not None and not self.loop.is_closed():
-            self.loop.call_soon_threadsafe(self._task.cancel)
-        self.join(timeout=timeout)
+        """Blocking variant for callers that really need to wait (tests, scripts)."""
+        self.stop_async()
+        if self.is_alive() and threading.current_thread() is not self:
+            self.join(timeout=timeout)
 
 
 def scan_devices(timeout: float = 8.0) -> dict:
