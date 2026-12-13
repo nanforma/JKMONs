@@ -58,7 +58,7 @@ import i18n  # noqa: E402
 import jkcore  # noqa: E402
 from i18n import tr  # noqa: E402
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 WEBSITE = "https://github.com/nanforma/JKMONs"
 CONFIG = Path.home() / ".config" / "jkmon" / "config.json"
 log = logging.getLogger("jkmon.gui")
@@ -252,10 +252,20 @@ CHEMISTRIES = {
                                  (3.50, 0.90), (3.65, 1.00))),
     "lto": ("LTO", 2.3, ((1.50, 0.00), (1.90, 0.05), (2.10, 0.20), (2.25, 0.50), (2.35, 0.75),
                          (2.50, 0.90), (2.80, 1.00))),
-    "nmc": ("NMC/NCA", 3.7, ((3.00, 0.00), (3.30, 0.05), (3.50, 0.20), (3.60, 0.35), (3.70, 0.50),
+    "nmc": ("NMC/NCA", 3.6, ((3.00, 0.00), (3.30, 0.05), (3.50, 0.20), (3.60, 0.35), (3.70, 0.50),
                              (3.80, 0.65), (3.90, 0.78), (4.00, 0.88), (4.10, 0.95), (4.20, 1.00))),
 }
 DEFAULT_CHEM = "lifepo4"
+
+
+def nominal_pack_volts(d: dict, chem: str) -> float:
+    """Nominal pack voltage for the chosen chemistry (cells x nominal cell volts, e.g. 4S LiFePO4 = 12.8 V).
+    If the cells are far outside that chemistry's voltage range, the measured pack voltage is used."""
+    _name, nominal, curve = CHEMISTRIES.get(chem, CHEMISTRIES[DEFAULT_CHEM])
+    avg_cell = d["pack_v"] / max(1, d["cell_count"])
+    if curve[0][0] - 0.1 <= avg_cell <= curve[-1][0] + 0.05:
+        return d["cell_count"] * nominal
+    return d["pack_v"]
 
 
 def cell_fill(v: float, chem: str) -> float:
@@ -1018,7 +1028,7 @@ class App(Gtk.Window):
 
         self.cap_kv.set_rows([(tr("Remaining"), tr("{v:.2f} Ah").format(v=d["cap_remaining"])),
                               (tr("Nominal"), tr("{v:.2f} Ah").format(v=d["cap_nominal"])),
-                              (tr("Stored energy"), tr("{v:.2f} kWh").format(v=d["cap_remaining"] * d["pack_v"] / 1000))])
+                              (tr("Stored energy"), tr("{v:.2f} kWh").format(v=d["cap_remaining"] * nominal_pack_volts(d, self.chem) / 1000))])
         self.life_kv.set_rows([(tr("Cycles"), d["cycles"]),
                                (tr("Total throughput"), tr("{v:.0f} Ah").format(v=d["cycle_capacity"])),
                                (tr("Run time"), dur(d["runtime_s"]))])
@@ -1053,10 +1063,7 @@ class App(Gtk.Window):
             # Nominal cell voltage of the chosen battery type (LiFePO4 3.2 V: 4S = 12.8 V); the cell count and
             # capacity come from the BMS. If the cells are far outside the type's voltage range, the measured
             # pack voltage is used instead.
-            _name, nominal, curve = CHEMISTRIES[self.chem]
-            avg_cell = d["pack_v"] / max(1, d["cell_count"])
-            volts = d["cell_count"] * nominal if curve[0][0] - 0.1 <= avg_cell <= curve[-1][0] + 0.05 else d["pack_v"]
-            self.bar_scale = (d["cap_nominal"] * volts) or 1000.0
+            self.bar_scale = (d["cap_nominal"] * nominal_pack_volts(d, self.chem)) or 1000.0
         self.bar_value = d["power"]
         self.load_bar.queue_draw()
 
