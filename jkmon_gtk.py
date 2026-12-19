@@ -58,7 +58,7 @@ import i18n  # noqa: E402
 import jkcore  # noqa: E402
 from i18n import tr  # noqa: E402
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 WEBSITE = "https://github.com/nanforma/JKMONs"
 CONFIG = Path.home() / ".config" / "jkmon" / "config.json"
 log = logging.getLogger("jkmon.gui")
@@ -227,6 +227,7 @@ class CellWidget(Gtk.Box):
     def __init__(self, n: int):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.get_style_context().add_class("cellcard")
+        self.set_size_request(92, -1)  # stable card width, independent of the digits shown
         top = Gtk.Box(spacing=6)
         top.pack_start(label(tr("#{n}").format(n=n), css="sub"), False, False, 0)
         self.res = label(css="sub", xalign=1.0, hexpand=True)
@@ -980,6 +981,10 @@ class App(Gtk.Window):
             for ch in self.cells_flow.get_children():
                 self.cells_flow.remove(ch)
             self.cell_widgets = [CellWidget(c["n"]) for c in cells]
+            # fixed number of columns: the cards never re-flow into another row when the window is narrowed
+            cols = max(1, min(len(cells), 4))
+            self.cells_flow.set_min_children_per_line(cols)
+            self.cells_flow.set_max_children_per_line(cols)
             for cw in self.cell_widgets:
                 self.cells_flow.add(cw)
                 cw.get_parent().set_can_focus(False)
