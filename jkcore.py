@@ -350,8 +350,20 @@ def _pick_chars(client):
 # Upper bound for the BLE disconnect when a session ends. A device that does not answer must not keep the
 # session (and the GUI's wait for it) alive; the link is then dropped by BlueZ.
 CLOSE_TIMEOUT = 2.0
+# First pause before a repeated connection attempt (then 2x, 4x ... up to 30 s). Short, because the first
+# attempt often fails while the BMS still holds the previous link.
+RETRY_FIRST = 1
 # How long a new session waits for the previous one to release the BMS before it connects.
 PREV_WAIT = 8.0
+
+
+# Pause after a transient local BlueZ error (see _is_transient).
+TRANSIENT_RETRY = 0.5
+
+
+def _is_transient(exc: BaseException) -> bool:
+    text = repr(exc)
+    return any(k in text for k in ("InProgress", "No Bluetooth adapters", "NotReady", "Not Ready"))
 
 
 async def _close_client(client):
@@ -371,8 +383,9 @@ async def ble_loop(mon: Monitor, args):
     from bleak import BleakClient, BleakScanner
 
     prefix = args.name_prefix.upper()
-    delay = 3
+    delay = RETRY_FIRST
     while True:
+        stage = "scan"
         try:
             mon.set_status("scanning")
             if args.address:
@@ -402,6 +415,7 @@ async def ble_loop(mon: Monitor, args):
                 except Exception as e:  # noqa: BLE001 - e.g. no D-Bus; try to connect anyway
                     log.warning("pairing step skipped: %r", e)
 
+            stage = "connect"
             mon.set_status("connecting", dev.address)
             gone = asyncio.Event()
             asm = FrameAssembler()
@@ -426,8 +440,9 @@ async def ble_loop(mon: Monitor, args):
                 await asyncio.sleep(0.6)
                 await send(CMD_CELL_INFO)
                 mon.last_frame = 0.0
+                stage = "session"
                 mon.set_status("connected", dev.address)
-                delay = 3
+                delay = RETRY_FIRST
                 started = time.monotonic()
 
                 while not gone.is_set():
@@ -443,10 +458,15 @@ async def ble_loop(mon: Monitor, args):
         except asyncio.CancelledError:
             raise
         except Exception as e:  # noqa: BLE001
-            log.warning("BLE error: %r", e)
+            log.warning("BLE error (%s): %r", stage, e)
+            if _is_transient(e):
+                # BlueZ is busy ("Operation already in progress") or briefly has no adapter: not a fault of the
+                # BMS, so retry soon and do not back off.
+                delay = TRANSIENT_RETRY
         mon.set_status("offline")
         await asyncio.sleep(delay)
-        delay = min(delay * 2, 30)
+        delay = delay * 2 if delay > TRANSIENT_RETRY else RETRY_FIRST
+        delay = min(delay, 30)
 
 
 # --------------------------------------------------------------------------
