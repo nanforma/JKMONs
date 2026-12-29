@@ -46,7 +46,7 @@ import gi  # noqa: E402
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GLib, Gio, Gtk, Pango  # noqa: E402
 
 try:
     gi.require_version("GdkPixbuf", "2.0")
@@ -58,7 +58,7 @@ import i18n  # noqa: E402
 import jkcore  # noqa: E402
 from i18n import tr  # noqa: E402
 
-VERSION = "1.3.3"
+VERSION = "1.4.0"
 WEBSITE = "https://github.com/nanforma/JKMONs"
 CONFIG = Path.home() / ".config" / "jkmon" / "config.json"
 log = logging.getLogger("jkmon.gui")
@@ -66,6 +66,9 @@ LOGFILE = Path.home() / ".cache" / "jkmon" / "jkmon.log"
 
 CSS = b"""
 .card { background-color: alpha(@theme_fg_color, 0.06); border-radius: 12px; padding: 12px 14px; }
+.card.drop-card { box-shadow: inset 0 0 0 2px #4da3ff; }
+.card.dragging { box-shadow: inset 0 0 0 2px alpha(@theme_fg_color, 0.4); }
+.grip { font-size: 18px; opacity: 0.22; padding: 0 2px; }
 .cardtitle { font-size: 9pt; font-weight: 600; opacity: 0.6; }
 .big { font-size: 26pt; font-weight: 700; }
 .sub { opacity: 0.65; font-size: 9.5pt; }
@@ -184,6 +187,24 @@ def label(text="", xalign=0.0, css=None, markup=False, **kw):
     return lb
 
 
+def system_monospace_font():
+    """(family, size in pt) of the desktop's monospace font setting (GNOME / Cinnamon / MATE), or None."""
+    source = Gio.SettingsSchemaSource.get_default()
+    for schema in ("org.gnome.desktop.interface", "org.cinnamon.desktop.interface", "org.mate.interface"):
+        try:
+            found = source.lookup(schema, True) if source else None
+            if found is None or not found.has_key("monospace-font-name"):
+                continue
+            name = Gio.Settings.new(schema).get_string("monospace-font-name")
+            desc = Pango.FontDescription.from_string(name)
+            family = (desc.get_family() or "").split(",")[0].strip()
+            if family:
+                return family, (desc.get_size() / Pango.SCALE) or 10
+        except Exception:  # noqa: BLE001 - fall back to the generic monospace font
+            continue
+    return None
+
+
 def card(title: str) -> Gtk.Box:
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
     box.get_style_context().add_class("card")
@@ -296,6 +317,20 @@ class GtkLogHandler(logging.Handler):
         return False
 
 
+# Cards below the error plaque can be rearranged by dragging. Rows keep their cards (a card can only swap
+# with another card of its own row), but the rows themselves can swap places.
+DEFAULT_LAYOUT = [["cells", "state"], ["capacity", "lifetime", "device"], ["load"]]
+WIDE_CARDS = {"cells"}  # takes two of the three equal columns
+DND_TARGET = "application/x-jkmons-card"
+
+
+def valid_layout(layout) -> bool:
+    try:
+        return sorted(sorted(r) for r in layout) == sorted(sorted(r) for r in DEFAULT_LAYOUT)
+    except TypeError:
+        return False
+
+
 class App(Gtk.Window):
     def __init__(self):
         super().__init__(title="JKMONs")
@@ -309,6 +344,9 @@ class App(Gtk.Window):
         i18n.set_lang(self.cfg.get("lang", i18n.DEFAULT))
         self.worker = None
         self.devices = {}
+        saved_layout = self.cfg.get("layout")
+        self.layout = [list(r) for r in (saved_layout if valid_layout(saved_layout) else DEFAULT_LAYOUT)]
+        self.drag_name = None
         self.chem = self.cfg.get("chem", DEFAULT_CHEM)
         if self.chem not in CHEMISTRIES:
             self.chem = DEFAULT_CHEM
@@ -438,6 +476,12 @@ class App(Gtk.Window):
 
         self.log_view = Gtk.TextView(buffer=self.log_buffer, editable=False, monospace=True,
                                      wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        mono = system_monospace_font()  # the log uses the desktop's own monospace font
+        if mono:
+            fprov = Gtk.CssProvider()
+            fprov.load_from_data(('textview { font-family: "%s"; font-size: %spt; }'
+                                  % (mono[0].replace('"', ""), mono[1])).encode())
+            self.log_view.get_style_context().add_provider(fprov, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.log_view.set_left_margin(8)
         self.log_view.set_top_margin(6)
         sw = Gtk.ScrolledWindow()
@@ -716,8 +760,7 @@ class App(Gtk.Window):
         set_class(self.err_box, "ok", True)
         root.pack_start(self.err_box, False, False, 0)
 
-        mid = Gtk.Grid(column_spacing=12)
-        root.pack_start(mid, False, False, 0)
+        cards = {}
         c = card(tr("Cells"))
         self.cells_title = c.get_children()[0]
         self.cells_flow = Gtk.FlowBox()
@@ -734,25 +777,24 @@ class App(Gtk.Window):
         self.cellstats_lbl = label(css="sub", wrap=True)
         c.pack_start(self.cellstats_lbl, False, False, 0)
         c.set_hexpand(True)
-        mid.attach(c, 0, 0, 1, 1)
+        cards["cells"] = c
 
         c = card(tr("State"))
-        c.set_size_request(260, -1)
         self.chips = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)  # one chip per line, always
         c.pack_start(self.chips, False, False, 0)
-        c.pack_start(label(tr("Temperatures").upper(), css="cardtitle"), False, False, 6)
+        temps_title = label(tr("Temperatures").upper(), css="cardtitle")
+        temps_title.set_margin_top(12)  # extra space above, so the title does not stick to the chips
+        c.pack_start(temps_title, False, False, 6)
         self.temps_kv = KV()
         c.pack_start(self.temps_kv, False, False, 0)
-        mid.attach(c, 1, 0, 1, 1)
+        cards["state"] = c
 
-        low = Gtk.Grid(column_spacing=12, column_homogeneous=True)
-        root.pack_start(low, False, False, 0)
         self.cap_kv, self.life_kv, self.dev_kv = KV(), KV(), KV()
-        for i, (title, kv) in enumerate(((tr("Capacity"), self.cap_kv), (tr("Lifetime"), self.life_kv),
-                                         (tr("Device"), self.dev_kv))):
+        for name, title, kv in (("capacity", tr("Capacity"), self.cap_kv), ("lifetime", tr("Lifetime"), self.life_kv),
+                                ("device", tr("Device"), self.dev_kv)):
             c = card(title)
             c.pack_start(kv, False, False, 0)
-            low.attach(c, i, 0, 1, 1)
+            cards[name] = c
 
         c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         c.get_style_context().add_class("card")
@@ -772,9 +814,148 @@ class App(Gtk.Window):
         bot.attach(self.load_state_lbl, 0, 0, 1, 1)
         bot.attach(self.load_time_lbl, 1, 0, 1, 1)
         c.pack_start(bot, False, False, 0)
-        root.pack_start(c, False, False, 0)
+        cards["load"] = c
+
+        # the cards live in draggable event boxes, laid out in rows according to self.layout
+        self.cards = cards
+        self.card_boxes = {name: self.make_draggable(name, w) for name, w in cards.items()}
+        self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        root.pack_start(self.rows_box, False, False, 0)
+        self.apply_layout()
         self.refresh_placeholder()
         return self.mon_stack
+
+    # ------------------------------------------------------------ rearranging cards (drag and drop)
+    def apply_layout(self):
+        for row in self.rows_box.get_children():
+            for eb in row.get_children():
+                row.remove(eb)
+            self.rows_box.remove(row)
+        for names in self.layout:
+            grid = Gtk.Grid(column_spacing=12, column_homogeneous=True)  # the same 3 equal columns in every row
+            col = 0
+            for name in names:
+                span = 3 if len(names) == 1 else (2 if name in WIDE_CARDS else 1)
+                grid.attach(self.card_boxes[name], col, 0, span, 1)
+                self.card_boxes[name].show()
+                col += span
+            self.rows_box.pack_start(grid, False, False, 0)
+            grid.show()
+
+    def make_draggable(self, name, widget):
+        """The whole card is a drop target; it is picked up only by the grip (≡) at the right of its header."""
+        targets = [Gtk.TargetEntry.new(DND_TARGET, Gtk.TargetFlags.SAME_APP, 0)]
+
+        grip = Gtk.EventBox()
+        grip.set_visible_window(False)
+        grip.add(label("≡", css="grip"))
+        grip.set_tooltip_text(tr("Drag to rearrange"))
+        grip.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, targets, Gdk.DragAction.MOVE)
+        grip.connect("drag-begin", self.on_drag_begin, name)
+        grip.connect("drag-data-get", self.on_drag_data_get, name)
+        grip.connect("drag-end", self.on_drag_end, name)
+        grip.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        grip.connect("enter-notify-event", self.on_grip_cursor, True)
+        grip.connect("leave-notify-event", self.on_grip_cursor, False)
+
+        # header row = the card's first line (title, or the current/power line) + the grip on its right
+        first = widget.get_children()[0]
+        widget.remove(first)
+        header = Gtk.Box(spacing=6)
+        header.pack_start(first, True, True, 0)
+        header.pack_end(grip, False, False, 0)
+        widget.pack_start(header, False, False, 0)
+        widget.reorder_child(header, 0)
+
+        eb = Gtk.EventBox()
+        eb.set_visible_window(False)
+        eb.add(widget)
+        eb.drag_dest_set(0, targets, Gdk.DragAction.MOVE)
+        eb.connect("drag-motion", self.on_drag_motion, name)
+        eb.connect("drag-leave", self.on_drag_leave)
+        eb.connect("drag-drop", self.on_drag_drop)
+        eb.connect("drag-data-received", self.on_drag_received, name)
+        return eb
+
+    def on_grip_cursor(self, grip, event, inside):
+        """Grab cursor only while the pointer is over a grip. (An event box without its own window shares the
+        window of the whole form, so the cursor is switched on enter/leave instead of being set once.)"""
+        win = self.get_window()
+        if win is not None:
+            win.set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "grab") if inside else None)
+        return False
+
+    def row_of(self, name):
+        for i, names in enumerate(self.layout):
+            if name in names:
+                return i
+        return -1
+
+    def clear_drop_marks(self):
+        for w in self.cards.values():
+            set_class(w, "drop-card", False)
+
+    def on_drag_begin(self, grip, ctx, name):
+        self.drag_name = name
+        set_class(self.cards[name], "dragging", True)  # grey frame on the card itself
+        try:  # no floating picture: the drag icon is fully transparent
+            import cairo
+            Gtk.drag_set_icon_surface(ctx, cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+        except Exception:  # noqa: BLE001 - the default icon is acceptable
+            pass
+
+    def on_drag_data_get(self, eb, ctx, data, info, time, name):
+        data.set(Gdk.Atom.intern(DND_TARGET, False), 8, name.encode())
+
+    def on_drag_end(self, grip, ctx, name):
+        self.drag_name = None
+        set_class(self.cards[name], "dragging", False)
+        self.clear_drop_marks()
+
+    def on_drag_motion(self, eb, ctx, x, y, time, name):
+        src = self.drag_name
+        if src is None:
+            return False
+        self.clear_drop_marks()
+        if src == name:  # dropping a card on itself does nothing
+            return False
+        if self.row_of(src) == self.row_of(name):  # swap two cards of a row: mark the target card
+            set_class(self.cards[name], "drop-card", True)
+        else:  # swap two rows: mark the whole target row
+            for n in self.layout[self.row_of(name)]:
+                set_class(self.cards[n], "drop-card", True)
+        Gdk.drag_status(ctx, Gdk.DragAction.MOVE, time)
+        return True
+
+    def on_drag_leave(self, eb, ctx, time):
+        self.clear_drop_marks()
+
+    def on_drag_drop(self, eb, ctx, x, y, time):
+        eb.drag_get_data(ctx, Gdk.Atom.intern(DND_TARGET, False), time)
+        return True
+
+    def on_drag_received(self, eb, ctx, x, y, data, info, time, name):
+        src = self.drag_name
+        ok = bool(src) and src != name
+        Gtk.drag_finish(ctx, ok, False, time)
+        self.clear_drop_marks()
+        if ok:
+            GLib.idle_add(self.move_card, src, name)  # rearrange after the drag has fully ended
+
+    def move_card(self, src, dst):
+        rs, rd = self.row_of(src), self.row_of(dst)
+        if rs < 0 or rd < 0:
+            return False
+        if rs == rd:
+            row = self.layout[rs]
+            i, j = row.index(src), row.index(dst)
+            row[i], row[j] = row[j], row[i]
+        else:
+            self.layout[rs], self.layout[rd] = self.layout[rd], self.layout[rs]
+        self.apply_layout()
+        self.cfg["layout"] = [list(r) for r in self.layout]
+        save_config(self.cfg)
+        return False
 
     def refresh_placeholder(self):
         self.wait_lbl.set_text(tr("Waiting for data from the BMS…") if self.worker else tr("Not connected"))
